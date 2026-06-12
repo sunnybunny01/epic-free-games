@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Epic 免费游戏助手",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "自动检测并领取 Epic 游戏商城每周免费游戏",
   "permissions": [
     "storage",
