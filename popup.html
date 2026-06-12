@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Epic 免费游戏助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <!-- 头部 -->
+    <header class="header">
+      <div class="header-left">
+        <img src="icons/icon48.png" alt="" class="logo">
+        <h1>Epic 免费游戏助手</h1>
+      </div>
+      <span class="version">v1.0</span>
+    </header>
+
+    <!-- 状态栏 -->
+    <div class="status-bar" id="statusBar">
+      <span class="status-dot" id="statusDot"></span>
+      <span id="statusText">正在加载...</span>
+    </div>
+
+    <!-- 加载动画 -->
+    <div class="loading" id="loading">
+      <div class="spinner"></div>
+      <p>正在检查并领取免费游戏...</p>
+    </div>
+
+    <!-- 游戏列表 -->
+    <div class="game-list" id="gameList">
+      <!-- 动态填充 -->
+    </div>
+
+    <!-- 空状态 -->
+    <div class="empty-state" id="emptyState" style="display:none">
+      <div class="empty-icon">🎮</div>
+      <p>暂未检测到免费游戏</p>
+      <span class="empty-hint">Epic 通常在每周四更新免费游戏</span>
+    </div>
+
+    <!-- 错误状态 -->
+    <div class="error-state" id="errorState" style="display:none">
+      <div class="error-icon">⚠️</div>
+      <p id="errorText"></p>
+    </div>
+
+    <!-- 底部操作区 -->
+    <footer class="footer">
+      <button class="btn-primary" id="btnCheck">
+        <span class="btn-icon">🔄</span>
+        <span id="btnText">立即检查并领取</span>
+      </button>
+      <a class="link-epic" href="https://store.epicgames.com/zh-CN/free-games" target="_blank">
+        前往 Epic 免费游戏页面 →
+      </a>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
