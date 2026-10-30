@@ -206,28 +206,72 @@ body {
   color: #f39c12;
 }
 
+.game-status.available {
+  background: rgba(52, 152, 219, 0.15);
+  color: #3498db;
+}
+
+.game-status.blocked {
+  background: rgba(243, 156, 18, 0.15);
+  color: #f39c12;
+}
+
 .game-status.failed {
   background: rgba(231, 76, 60, 0.15);
   color: #e74c3c;
 }
 
-/* 手动领取按钮 */
-.manual-btn {
-  display: inline-block;
-  margin-top: 4px;
+.game-note {
+  color: #c0825a;
+}
+
+/* 卡片操作区 */
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.claim-btn {
   padding: 3px 10px;
   font-size: 11px;
   font-weight: 600;
   color: #fff;
   background: #e67e22;
+  border: none;
   border-radius: 6px;
-  text-decoration: none;
+  cursor: pointer;
   transition: background 0.2s;
-  width: fit-content;
 }
 
-.manual-btn:hover {
+.claim-btn:hover {
   background: #d35400;
+}
+
+.claim-btn:disabled {
+  background: #2d313a;
+  color: #666;
+  cursor: default;
+}
+
+.mark-btn {
+  padding: 0;
+  font-size: 11px;
+  color: #666;
+  background: none;
+  border: none;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.mark-btn:hover {
+  color: #999;
+}
+
+.mark-btn:disabled {
+  color: #444;
+  cursor: default;
 }
 
 /* ===== 下周预告分隔线 ===== */

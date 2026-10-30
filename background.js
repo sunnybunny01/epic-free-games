@@ -1,12 +1,14 @@
 /* ============================================================
-   Epic 免费游戏助手 - Background Service Worker (v1.1)
-   自动检测并领取 Epic Games Store 每周免费游戏
+   Epic 免费游戏助手 - Background Service Worker (v1.2)
+   检测 Epic Games Store 每周免费游戏，并登记页面内领取任务
    ============================================================ */
 
 // ===== 常量配置 =====
 const FREE_GAMES_API = 'https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions';
 const CHECK_ALARM = 'epic-free-check';
 const CHECK_INTERVAL_MINUTES = 8 * 60; // 每 8 小时检查一次
+const PENDING_TTL_MS = 15 * 60 * 1000; // 领取任务有效期（预留登录时间）
+const PENDING_STATUSES = ['available', 'need_manual', 'blocked', 'failed'];
 
 // ===== 数据获取函数 =====
 
@@ -57,7 +59,7 @@ async function fetchFreeGames() {
 
       const originalPrice = el.price?.totalPrice?.fmtPrice?.originalPrice || '';
 
-      const storeUrl = `https://store.epicgames.com/zh-CN/p/${productSlug}`;
+      const storeUrl = `https://store.epicgames.com/p/${productSlug}`;
 
       // --- 当前免费游戏 ---
       const promoGroups = el.promotions?.promotionalOffers || [];
@@ -88,7 +90,8 @@ async function fetchFreeGames() {
           imageUrl,
           originalPrice,
           storeUrl,
-          purchaseUrl: `https://store.epicgames.com/zh-CN/purchase?offers=1-${el.namespace}-${el.id}`,
+          // 结算页必须使用不带语言前缀的路径，带 /zh-CN/ 会被重定向并返回 400
+          purchaseUrl: `https://store.epicgames.com/purchase?offers=1-${el.namespace}-${el.id}`,
           freeUntil: currentOffer.endDate
         });
       }
@@ -129,140 +132,130 @@ async function fetchFreeGames() {
   }
 }
 
-// ===== 领取相关函数 =====
+// ===== 领取：页面内代点 =====
 
-/** 获取 XSRF Token */
-async function getXsrfToken(domain) {
-  try {
-    const cookie = await chrome.cookies.get({
-      url: `https://${domain}`,
-      name: 'XSRF-TOKEN'
+/**
+ * 打开游戏商品页并登记待领取任务。
+ * 直接打开 /purchase 结算页在未登录时会返回 400（Account id is missing），
+ * 所以先打开商品页：由 claim-helper.js 点击「获取」，Epic 自己会处理登录与结算。
+ */
+async function openClaimTab({ offerId, title, url }) {
+  if (!offerId || !url) {
+    throw new Error('缺少领取参数');
+  }
+
+  await chrome.storage.session.set({
+    pendingClaim: {
+      offerId,
+      title: title || '',
+      url,
+      createdAt: Date.now()
+    }
+  });
+
+  const tab = await chrome.tabs.create({ url, active: true });
+  const { pendingClaim } = await chrome.storage.session.get('pendingClaim');
+
+  if (pendingClaim && pendingClaim.offerId === offerId) {
+    await chrome.storage.session.set({
+      pendingClaim: { ...pendingClaim, tabId: tab.id }
     });
-    return cookie?.value || null;
-  } catch {
-    return null;
+  }
+
+  return { ok: true, tabId: tab.id };
+}
+
+/** content script 询问：当前标签页是否属于一个待领取任务 */
+async function getClaimContext(sender, url) {
+  const { pendingClaim } = await chrome.storage.session.get('pendingClaim');
+
+  if (!pendingClaim) return { active: false };
+  if (Date.now() - pendingClaim.createdAt > PENDING_TTL_MS) return { active: false };
+
+  const sameTab = typeof pendingClaim.tabId === 'number' && pendingClaim.tabId === sender.tab?.id;
+  const sameUrl = typeof url === 'string' && url.includes(pendingClaim.offerId);
+
+  if (!sameTab && !sameUrl) return { active: false };
+
+  return { active: true, offerId: pendingClaim.offerId, title: pendingClaim.title };
+}
+
+/** content script 回报领取结果 */
+async function handleClaimResult(sender, msg) {
+  const { pendingClaim } = await chrome.storage.session.get('pendingClaim');
+  const offerId = msg.offerId || pendingClaim?.offerId;
+  if (!offerId) return { ok: false };
+
+  const { latestResult } = await chrome.storage.local.get('latestResult');
+  const item = latestResult?.results?.find(r => r.offerId === offerId);
+  const title = item?.title || pendingClaim?.title || '免费游戏';
+
+  if (msg.status === 'claimed') {
+    await rememberClaimed(offerId, title);
+    await updateResultStatus(offerId, 'claimed', '');
+
+    chrome.notifications.create({
+      type: 'basic',
+      iconUrl: 'icons/icon128.png',
+      title: 'Epic 免费游戏助手',
+      message: `已领取：${title}`,
+      priority: 2
+    });
+  } else {
+    await updateResultStatus(
+      offerId,
+      'blocked',
+      msg.reason || '请在打开的页面中手动完成领取'
+    );
+  }
+
+  await chrome.storage.session.remove('pendingClaim');
+  return { ok: true };
+}
+
+/** 用户在 popup 里手动标记「我已领取」 */
+async function markClaimedByUser(offerId) {
+  const { latestResult } = await chrome.storage.local.get('latestResult');
+  const item = latestResult?.results?.find(r => r.offerId === offerId);
+
+  await rememberClaimed(offerId, item?.title || '');
+  await updateResultStatus(offerId, 'claimed', '已由用户手动确认');
+  return { ok: true };
+}
+
+/** 记录已领取，避免下次重复提示 */
+async function rememberClaimed(offerId, title) {
+  const { claimedGames = [] } = await chrome.storage.local.get('claimedGames');
+
+  if (!claimedGames.some(g => g.offerId === offerId)) {
+    claimedGames.push({
+      offerId,
+      title,
+      claimedAt: new Date().toISOString(),
+      status: 'claimed'
+    });
+    await chrome.storage.local.set({ claimedGames });
   }
 }
 
-/**
- * 尝试通过 API 领取游戏
- * 方法1: 使用 Epic 的 Order GraphQL API
- * 方法2: 使用 Epic 的 quick-purchase REST API
- * 如果都失败，返回 needManual: true
- */
-async function claimGame(namespace, offerId, title) {
-  // ---- 方法1: GraphQL Order API ----
-  try {
-    const xsrfToken = await getXsrfToken('www.epicgames.com');
-    const idempotencyKey = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+/** 更新最近一次检查结果里某款游戏的状态 */
+async function updateResultStatus(offerId, status, note) {
+  const { latestResult } = await chrome.storage.local.get('latestResult');
+  const item = latestResult?.results?.find(r => r.offerId === offerId);
+  if (!item) return;
 
-    const purchaseMutation = `
-      mutation quickPurchaseCatalogOffer(
-        $namespace: String!
-        $offerId: String!
-        $quantity: Int!
-        $idempotencyKey: String!
-      ) {
-        Order {
-          quickPurchaseCatalogOffer(
-            namespace: $namespace
-            offerId: $offerId
-            quantity: $quantity
-            idempotencyKey: $idempotencyKey
-          ) {
-            idempotencyKey
-            orderReport {
-              id
-              createdTotalPrice { discountPrice }
-            }
-          }
-        }
-      }`;
-
-    const headers = { 'Content-Type': 'application/json' };
-    if (xsrfToken) headers['X-XSRF-TOKEN'] = xsrfToken;
-
-    const resp = await fetch('https://graphql.epicgames.com/graphql', {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-      body: JSON.stringify({
-        query: purchaseMutation,
-        variables: { namespace, offerId, quantity: 1, idempotencyKey }
-      })
-    });
-
-    if (resp.ok) {
-      const data = await resp.json();
-
-      if (data.errors?.length) {
-        const msg = data.errors[0]?.message || '';
-        if (msg.includes('already own') || msg.includes('already entitled') || msg.includes('already purchased')) {
-          return { success: true, alreadyOwned: true };
-        }
-        console.warn(`[Epic助手] GraphQL 方法1 错误: ${msg}`);
-      } else if (data?.data?.Order?.quickPurchaseCatalogOffer) {
-        return { success: true, alreadyOwned: false };
-      }
-    } else {
-      console.warn(`[Epic助手] GraphQL API HTTP ${resp.status}`);
-    }
-  } catch (err) {
-    console.warn(`[Epic助手] 方法1 异常:`, err.message);
-  }
-
-  // ---- 方法2: Epic Store Order REST API ----
-  try {
-    const xsrfToken = await getXsrfToken('store.epicgames.com')
-                   || await getXsrfToken('www.epicgames.com');
-    const idempotencyKey = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
-
-    const orderResp = await fetch('https://store.epicgames.com/api/order/quick-purchase', {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(xsrfToken ? { 'X-XSRF-TOKEN': xsrfToken } : {})
-      },
-      body: JSON.stringify({
-        namespace,
-        offerId,
-        quantity: 1,
-        idempotencyKey
-      })
-    });
-
-    if (orderResp.ok) {
-      const data = await orderResp.json();
-      if (data?.idempotencyKey || data?.orderReport) {
-        return { success: true, alreadyOwned: false };
-      }
-      // 已拥有
-      if (data?.errorCode?.includes('already')) {
-        return { success: true, alreadyOwned: true };
-      }
-    } else if (orderResp.status === 409 || orderResp.status === 400) {
-      // 409 Conflict 通常表示已拥有
-      const data = await orderResp.json().catch(() => ({}));
-      if (data?.errorCode?.includes('already') || data?.errorMessage?.includes('already')) {
-        return { success: true, alreadyOwned: true };
-      }
-    }
-
-    console.warn(`[Epic助手] 方法2 HTTP ${orderResp.status}`);
-  } catch (err) {
-    console.warn(`[Epic助手] 方法2 异常:`, err.message);
-  }
-
-  // ---- 所有自动方法都失败，需要手动领取 ----
-  return { success: false, needManual: true, error: '自动领取接口不可用，请手动领取' };
+  item.status = status;
+  item.note = note || '';
+  await chrome.storage.local.set({ latestResult });
+  updateBadge(latestResult.results);
 }
 
 // ===== 核心逻辑 =====
 
-/** 检查并自动领取所有免费游戏 */
-async function checkAndClaimAll() {
+/** 检查本周免费游戏（不再后台静默领取，领取由页面内助手完成） */
+async function checkFreeGames() {
   const data = await fetchFreeGames();
+
   if (data === null) {
     return {
       error: '无法获取免费游戏列表，请检查网络连接',
@@ -278,42 +271,13 @@ async function checkAndClaimAll() {
     return { error: null, freeGames: [], upcomingGames: [], results: [] };
   }
 
-  // 读取已领取记录
   const { claimedGames = [] } = await chrome.storage.local.get('claimedGames');
   const claimedSet = new Set(claimedGames.map(g => g.offerId));
 
-  const results = [];
-
-  for (const game of games) {
-    if (claimedSet.has(game.offerId)) {
-      results.push({ ...game, status: 'already_claimed' });
-      continue;
-    }
-
-    const result = await claimGame(game.namespace, game.offerId, game.title);
-
-    if (result.success) {
-      results.push({
-        ...game,
-        status: result.alreadyOwned ? 'already_owned' : 'claimed'
-      });
-      claimedGames.push({
-        offerId: game.offerId,
-        title: game.title,
-        claimedAt: new Date().toISOString(),
-        status: result.alreadyOwned ? 'already_owned' : 'claimed'
-      });
-    } else if (result.needManual) {
-      results.push({ ...game, status: 'need_manual', error: result.error });
-    } else {
-      results.push({ ...game, status: 'failed', error: result.error });
-    }
-
-    // 请求间隔
-    await new Promise(r => setTimeout(r, 1500));
-  }
-
-  await chrome.storage.local.set({ claimedGames });
+  const results = games.map(game => ({
+    ...game,
+    status: claimedSet.has(game.offerId) ? 'already_claimed' : 'available'
+  }));
 
   const latestResult = {
     timestamp: new Date().toISOString(),
@@ -321,9 +285,10 @@ async function checkAndClaimAll() {
     upcomingGames: upcoming,
     results
   };
+
   await chrome.storage.local.set({ latestResult });
 
-  notifyResults(results);
+  notifyNewFreebies(results);
   updateBadge(results);
 
   return { error: null, freeGames: games, upcomingGames: upcoming, results };
@@ -331,46 +296,32 @@ async function checkAndClaimAll() {
 
 // ===== 通知 & 角标 =====
 
-function notifyResults(results) {
-  const claimed = results.filter(r => r.status === 'claimed');
-  const needManual = results.filter(r => r.status === 'need_manual');
-  const failed = results.filter(r => r.status === 'failed');
+/** 只在本周新出现免费游戏时通知一次 */
+async function notifyNewFreebies(results) {
+  const available = results.filter(r => r.status === 'available');
+  if (available.length === 0) return;
 
-  if (claimed.length > 0) {
-    const titles = claimed.map(r => r.title).join('、');
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: 'icons/icon128.png',
-      title: 'Epic 免费游戏助手',
-      message: `已成功领取：${titles}`,
-      priority: 2
-    });
-  }
+  const { notifiedOffers = [] } = await chrome.storage.local.get('notifiedOffers');
+  const fresh = available.filter(g => !notifiedOffers.includes(g.offerId));
+  if (fresh.length === 0) return;
 
-  if (needManual.length > 0 || failed.length > 0) {
-    const titles = [...needManual, ...failed].map(r => r.title).join('、');
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: 'icons/icon128.png',
-      title: 'Epic 免费游戏助手',
-      message: `以下游戏需要手动领取：${titles}\n请点击扩展图标查看详情`,
-      priority: 2
-    });
-  }
+  await chrome.storage.local.set({ notifiedOffers: available.map(g => g.offerId) });
+
+  chrome.notifications.create({
+    type: 'basic',
+    iconUrl: 'icons/icon128.png',
+    title: 'Epic 免费游戏助手',
+    message: `本周免费：${fresh.map(g => g.title).join('、')}。点击扩展图标一键领取。`,
+    priority: 2
+  });
 }
 
 function updateBadge(results) {
-  const unclaimed = results.filter(r =>
-    r.status === 'failed' || r.status === 'need_manual'
-  ).length;
-  const claimed = results.filter(r => r.status === 'claimed').length;
+  const pending = results.filter(r => PENDING_STATUSES.includes(r.status)).length;
 
-  if (unclaimed > 0) {
-    chrome.action.setBadgeText({ text: String(unclaimed) });
+  if (pending > 0) {
+    chrome.action.setBadgeText({ text: String(pending) });
     chrome.action.setBadgeBackgroundColor({ color: '#e74c3c' });
-  } else if (claimed > 0) {
-    chrome.action.setBadgeText({ text: '\u2713' });
-    chrome.action.setBadgeBackgroundColor({ color: '#2ecc71' });
   } else {
     chrome.action.setBadgeText({ text: '' });
   }
@@ -378,32 +329,47 @@ function updateBadge(results) {
 
 // ===== 生命周期事件 =====
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.set({ claimedGames: [], latestResult: null });
+chrome.runtime.onInstalled.addListener(async () => {
+  // 只在首次安装时初始化，升级时保留已领取记录
+  const { claimedGames } = await chrome.storage.local.get('claimedGames');
+  if (!Array.isArray(claimedGames)) {
+    await chrome.storage.local.set({ claimedGames: [] });
+  }
+
   chrome.alarms.create(CHECK_ALARM, { periodInMinutes: CHECK_INTERVAL_MINUTES });
-  checkAndClaimAll();
+  checkFreeGames();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create(CHECK_ALARM, { periodInMinutes: CHECK_INTERVAL_MINUTES });
-  checkAndClaimAll();
+  checkFreeGames();
 });
 
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === CHECK_ALARM) checkAndClaimAll();
+  if (alarm.name === CHECK_ALARM) checkFreeGames();
 });
 
-// ===== Popup 消息通信 =====
+// ===== Popup / Content Script 消息通信 =====
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg.action === 'checkNow') {
-    checkAndClaimAll().then(sendResponse);
-    return true;
-  }
-  if (msg.action === 'getData') {
-    chrome.storage.local.get(['latestResult', 'claimedGames'], data => {
-      sendResponse(data);
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  const handlers = {
+    checkNow: () => checkFreeGames(),
+    getData: () => chrome.storage.local.get(['latestResult', 'claimedGames']),
+    openClaim: () => openClaimTab(msg),
+    claimContext: () => getClaimContext(sender, msg.url),
+    claimResult: () => handleClaimResult(sender, msg),
+    markClaimed: () => markClaimedByUser(msg.offerId)
+  };
+
+  const handler = handlers[msg.action];
+  if (!handler) return;
+
+  Promise.resolve(handler())
+    .then(sendResponse)
+    .catch(err => {
+      console.error('[Epic助手] 消息处理失败:', msg.action, err);
+      sendResponse({ error: err?.message || String(err) });
     });
-    return true;
-  }
+
+  return true;
 });

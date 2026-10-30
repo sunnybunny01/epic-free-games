@@ -38,6 +38,7 @@ jobs:
             popup.html \
             popup.css \
             popup.js \
+            claim-helper.js \
             icons/
 
       - name: Create Release

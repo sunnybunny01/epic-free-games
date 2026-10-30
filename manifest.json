@@ -1,13 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Epic 免费游戏助手",
-  "version": "1.1.0",
-  "description": "自动检测并领取 Epic 游戏商城每周免费游戏",
+  "version": "1.2.0",
+  "description": "检测 Epic 游戏商城每周免费游戏，并在商店页面内自动完成领取",
+  "minimum_chrome_version": "102",
   "permissions": [
     "storage",
     "notifications",
-    "alarms",
-    "cookies"
+    "alarms"
   ],
   "host_permissions": [
     "https://*.epicgames.com/*"
@@ -15,6 +15,13 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["https://store.epicgames.com/*"],
+      "js": ["claim-helper.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_icon": {
